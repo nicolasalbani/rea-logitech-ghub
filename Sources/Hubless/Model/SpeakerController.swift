@@ -31,9 +31,9 @@ final class SpeakerController: ObservableObject, Identifiable {
     /// Level read from the device at connect; fills profiles that predate the subwoofer setting.
     private var deviceSubwoofer: Int?
 
-    init(device: IOHIDDevice) {
+    init(device: IOHIDDevice, runLoop: CFRunLoop) {
         hidDevice = device
-        transport = HIDPPDevice(device: device)
+        transport = HIDPPDevice(device: device, runLoop: runLoop)
         let vid = IOHIDDeviceGetProperty(device, kIOHIDVendorIDKey as CFString) as? Int ?? 0
         let pid = IOHIDDeviceGetProperty(device, kIOHIDProductIDKey as CFString) as? Int ?? 0
         let location = IOHIDDeviceGetProperty(device, kIOHIDLocationIDKey as CFString) as? Int ?? 0

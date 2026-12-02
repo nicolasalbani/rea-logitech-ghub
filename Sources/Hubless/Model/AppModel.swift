@@ -80,8 +80,9 @@ final class AppModel: ObservableObject {
     // MARK: Devices
 
     private func speakerArrived(_ device: IOHIDDevice) {
-        guard !speakers.contains(where: { $0.hidDevice == device }) else { return }
-        let controller = SpeakerController(device: device)
+        guard !speakers.contains(where: { $0.hidDevice == device }),
+              let runLoop = discovery.hidRunLoop else { return }
+        let controller = SpeakerController(device: device, runLoop: runLoop)
         Task {
             do {
                 let snapshot = try await controller.probe()

@@ -35,6 +35,8 @@ final class DeviceDiscovery: @unchecked Sendable {
     static let logitechVendorID = 0x046D
 
     private let hidThread = RunLoopThread()
+    /// Run loop the HID manager (and therefore every HID++ device) is scheduled on. Set by `start()`.
+    private(set) var hidRunLoop: CFRunLoop?
     private var hidManager: IOHIDManager?
     private var notifyPort: IONotificationPortRef?
     private var addedIterator: io_iterator_t = 0
@@ -51,6 +53,7 @@ final class DeviceDiscovery: @unchecked Sendable {
         hidThread.name = "Hubless HID"
         hidThread.start()
         let runLoop = hidThread.waitUntilReady()
+        hidRunLoop = runLoop
         let manager = IOHIDManagerCreate(kCFAllocatorDefault, IOOptionBits(kIOHIDOptionsTypeNone))
         let matches: [[String: Any]] = [0xFF43, 0xFF00].map {
             [kIOHIDVendorIDKey: Self.logitechVendorID, kIOHIDDeviceUsagePageKey: $0]

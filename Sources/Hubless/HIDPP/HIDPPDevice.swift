@@ -45,27 +45,75 @@ final class HIDPPDevice: @unchecked Sendable {
     private var pendingMatch: (([UInt8]) -> Bool)?
     private var pendingReply: [UInt8]?
     private let replySignal = DispatchSemaphore(value: 0)
-    private let inputBuffer = UnsafeMutablePointer<UInt8>.allocate(capacity: 64)
     private var featureIndex: [UInt16: UInt8] = [:]
 
-    init(device: IOHIDDevice) {
+    /// Owns the report buffer IOKit writes into and is the callback context. IOKit fills the buffer on the
+    /// HID run-loop thread, so it must only be unregistered and freed on that thread; otherwise an in-flight
+    /// report lands in freed memory (heap corruption that later surfaces as a crash in unrelated code).
+    private final class InputSink {
+        let buffer: UnsafeMutablePointer<UInt8>
+        let capacity: Int
+        weak var owner: HIDPPDevice?
+        init(capacity: Int) {
+            self.capacity = capacity
+            buffer = .allocate(capacity: capacity)
+            buffer.initialize(repeating: 0, count: capacity)
+        }
+        deinit { buffer.deallocate() }
+    }
+
+    private let runLoop: CFRunLoop
+    private let sink: InputSink
+    private let closeLock = NSLock()
+    private var closed = false
+
+    /// `runLoop` must be the run loop the device is scheduled on (the IOHIDManager's).
+    init(device: IOHIDDevice, runLoop: CFRunLoop) {
         self.device = device
-        IOHIDDeviceOpen(device, IOOptionBits(kIOHIDOptionsTypeNone))
-        let context = Unmanaged.passUnretained(self).toOpaque()
-        IOHIDDeviceRegisterInputReportCallback(device, inputBuffer, 64, { context, _, _, _, _, report, length in
-            guard let context else { return }
-            let me = Unmanaged<HIDPPDevice>.fromOpaque(context).takeUnretainedValue()
-            me.handleInput(Array(UnsafeBufferPointer(start: report, count: length)))
-        }, context)
+        self.runLoop = runLoop
+        let maxInput = IOHIDDeviceGetProperty(device, kIOHIDMaxInputReportSizeKey as CFString) as? Int ?? 0
+        let sink = InputSink(capacity: max(64, maxInput))
+        self.sink = sink
+        sink.owner = self
+        let context = Unmanaged.passUnretained(sink).toOpaque()
+        Self.performSync(on: runLoop) {
+            IOHIDDeviceOpen(device, IOOptionBits(kIOHIDOptionsTypeNone))
+            IOHIDDeviceRegisterInputReportCallback(device, sink.buffer, sink.capacity, { context, _, _, _, _, report, length in
+                guard let context else { return }
+                let sink = Unmanaged<InputSink>.fromOpaque(context).takeUnretainedValue()
+                guard let me = sink.owner else { return }
+                me.handleInput(Array(UnsafeBufferPointer(start: report, count: min(length, sink.capacity))))
+            }, context)
+        }
     }
 
     deinit {
-        IOHIDDeviceRegisterInputReportCallback(device, inputBuffer, 64, nil, nil)
-        inputBuffer.deallocate()
+        close()
     }
 
+    /// Stops input delivery and closes the device. Teardown runs on the HID thread; the sink (and its buffer)
+    /// stays alive until then. Safe to call more than once.
     func close() {
-        IOHIDDeviceClose(device, IOOptionBits(kIOHIDOptionsTypeNone))
+        closeLock.lock()
+        let wasClosed = closed
+        closed = true
+        closeLock.unlock()
+        guard !wasClosed else { return }
+        let device = device, sink = sink
+        CFRunLoopPerformBlock(runLoop, CFRunLoopMode.defaultMode.rawValue) {
+            IOHIDDeviceRegisterInputReportCallback(device, sink.buffer, sink.capacity, nil, nil)
+            IOHIDDeviceClose(device, IOOptionBits(kIOHIDOptionsTypeNone))
+            withExtendedLifetime(sink) {}
+        }
+        CFRunLoopWakeUp(runLoop)
+    }
+
+    private static func performSync(on runLoop: CFRunLoop, _ block: @escaping () -> Void) {
+        if CFRunLoopGetCurrent() === runLoop { block(); return }
+        let done = DispatchSemaphore(value: 0)
+        CFRunLoopPerformBlock(runLoop, CFRunLoopMode.defaultMode.rawValue) { block(); done.signal() }
+        CFRunLoopWakeUp(runLoop)
+        done.wait()
     }
 
     private func handleInput(_ report: [UInt8]) {
@@ -93,6 +141,8 @@ final class HIDPPDevice: @unchecked Sendable {
             for (i, p) in params.prefix(16).enumerated() { packet[4 + i] = p }
 
             replyLock.lock()
+            // Drop a signal left by a reply that arrived just after the previous request timed out.
+            while replySignal.wait(timeout: .now()) == .success {}
             pendingReply = nil
             pendingMatch = { r in
                 // Success reply echoes feature index + function/swid; error reply is 0xFF <index> <fn|swid> <code>.
@@ -109,7 +159,8 @@ final class HIDPPDevice: @unchecked Sendable {
                 replyLock.lock(); pendingMatch = nil; replyLock.unlock()
                 throw HIDPPError.timeout
             }
-            replyLock.lock(); let reply = pendingReply ?? []; replyLock.unlock()
+            replyLock.lock(); let reply = pendingReply ?? []; pendingReply = nil; replyLock.unlock()
+            guard reply.count >= 6 else { throw HIDPPError.timeout }
             if reply[2] == 0xFF { throw HIDPPError.deviceError(code: reply[5]) }
             return Array(reply[4..<min(reply.count, 20)])
         }
